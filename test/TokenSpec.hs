@@ -6,8 +6,12 @@ module TokenSpec where
 import Control.Concurrent
 import qualified Control.Exception as E
 import Crypto.Token
+import Control.Monad
 import Data.Bits (xor)
 import qualified Data.ByteString as BS
+import Data.IORef
+import Data.Word (Word64)
+import GHC.Clock (getMonotonicTimeNSec)
 import Test.Hspec
 
 ----------------------------------------------------------------
@@ -37,6 +41,30 @@ spec = do
             t2 <- encryptToken mgr "Bar"
             decryptToken mgr t1 `shouldReturn` Nothing
             decryptToken mgr t2 `shouldReturn` Just "Bar"
+
+        it "rotates once per interval while many threads make tokens" $ do
+            -- two slots: a second rotation would replace the secret of
+            -- the tokens made before the boundary
+            mgr <- spawnTokenManager $ defaultConfig{interval = 2, tokenLifetime = 2}
+            -- from 0.6 s before a boundary to 0.6 s after it
+            now <- getMonotonicTimeNSec
+            let boundary = (now `div` 2000000000 + 1) * 2000000000
+                start = boundary - 600000000
+            when (now < start) $ sleepUntil start
+            dones <- replicateM 8 $ do
+                done <- newEmptyMVar
+                ref <- newIORef []
+                _ <- forkIO $ do
+                    makeTokens mgr (boundary + 600000000) ref (0 :: Int)
+                    putMVar done ()
+                return (done, ref)
+            mapM_ (takeMVar . fst) dones
+            ts <- concat <$> mapM (readIORef . snd) dones
+            any ((< boundary) . fst) ts `shouldBe` True
+            any ((> boundary) . fst) ts `shouldBe` True
+            forM_ (reverse ts) $ \(_, t) ->
+                decryptToken mgr t `shouldReturn` Just "Foo"
+            killTokenManager mgr
 
         it "forgets its secrets when killed" $ do
             mgr <- spawnTokenManager defaultConfig
@@ -73,6 +101,19 @@ spec = do
         it "refuses a non-positive interval" $
             spawnTokenManager defaultConfig{interval = 0}
                 `shouldThrow` (\(_ :: E.IOException) -> True)
+
+-- Making tokens as fast as possible, keeping some of them.
+makeTokens :: TokenManager -> Word64 -> IORef [(Word64, BS.ByteString)] -> Int -> IO ()
+makeTokens mgr deadline ref i = do
+    t <- encryptToken mgr "Foo"
+    now <- getMonotonicTimeNSec
+    when (i `mod` 64 == 0) $ modifyIORef' ref ((now, t) :)
+    when (now < deadline) $ makeTokens mgr deadline ref (i + 1)
+
+sleepUntil :: Word64 -> IO ()
+sleepUntil t = do
+    now <- getMonotonicTimeNSec
+    when (now < t) $ threadDelay $ fromIntegral ((t - now) `div` 1000)
 
 roundTrip :: Config -> IO ()
 roundTrip conf =
