@@ -35,7 +35,6 @@ import qualified Data.ByteString as BS
 import qualified Data.IORef as I
 import Data.Word
 import GHC.Clock (getMonotonicTimeNSec)
-import GHC.Conc.Sync (labelThread)
 import Network.ByteOrder
 
 ----------------------------------------------------------------
@@ -51,6 +50,7 @@ data Config = Config
     -- ^ The token lifetime in seconds, that is, tokens can be decrypted in this period.
     --   It is cut short if it spans more than 65535 intervals.
     , threadName :: String
+    -- ^ Not used: no thread is spawned any more.
     }
     deriving (Eq, Show)
 
@@ -73,11 +73,11 @@ data TokenManager = TokenManager
     { headerKey :: AES256
     , getEncryptSecret :: IO (Secret, Index)
     , getDecryptSecret :: Index -> IO Secret
-    , threadId :: ThreadId
     , lifetimeNSec :: Word64
     }
 
--- | Spawning a token manager.
+-- | Spawning a token manager.  No thread is spawned: a new secret is
+--   made when a token is encrypted after an 'interval' has passed.
 --   This throws an 'IOError' if 'interval' is not positive.
 spawnTokenManager :: Config -> IO TokenManager
 spawnTokenManager Config{..} = do
@@ -92,44 +92,35 @@ spawnTokenManager Config{..} = do
     arr <- newArray (0, slots - 1) emp
     ent <- generateSecret
     writeArray arr 0 ent
-    ref <- I.newIORef 0
-    tid <- forkIO $ loop arr ref
-    labelThread tid threadName
+    epoch <- currentEpoch
+    var <- newMVar (0, epoch)
     hkey <- newHeaderKey
     return $
-        TokenManager hkey (readCurrentSecret arr ref) (readSecret arr) tid $
+        TokenManager hkey (readCurrentSecret arr var) (readSecret arr) $
             fromIntegral lifetime * 1000000000
   where
-    loop arr ref = do
-        delaySeconds interval
-        -- a failed rotation is retried at the next interval
-        update arr ref `E.catch` ignoreSync
-        loop arr ref
-    ignoreSync :: E.SomeException -> IO ()
-    ignoreSync e = case E.fromException e of
-        Just (E.SomeAsyncException _) -> E.throwIO e
-        Nothing -> return ()
-    update :: IOArray Int Secret -> I.IORef Int -> IO ()
-    update arr ref = do
-        idx0 <- I.readIORef ref
+    currentEpoch = (`div` intervalNSec) <$> getMonotonicTimeNSec
+    intervalNSec = fromIntegral interval * 1000000000 :: Word64
+    -- The secrets of the intervals passed since the last rotation are
+    -- replaced; with more of them than slots, each slot once.
+    readCurrentSecret
+        :: IOArray Int Secret -> MVar (Int, Word64) -> IO (Secret, Index)
+    readCurrentSecret arr var = modifyMVar var $ \(idx, epoch0) -> do
+        epoch <- max epoch0 <$> currentEpoch
         n <- rangeSize <$> getBounds arr
-        let idx = (idx0 + 1) `mod` n
-        sec <- generateSecret
-        writeArray arr idx sec
-        I.writeIORef ref idx
+        let steps = epoch - epoch0
+            idx' = (idx + fromIntegral (steps `mod` fromIntegral n)) `mod` n
+            k = fromIntegral (min steps (fromIntegral n)) :: Int
+        mapM_
+            (\j -> generateSecret >>= writeArray arr ((idx' - j) `mod` n))
+            [0 .. k - 1]
+        sec <- readArray arr idx'
+        return ((idx', epoch), (sec, fromIntegral idx'))
 
--- threadDelay's microseconds overflow a 32-bit Int after 35 minutes.
-delaySeconds :: Int -> IO ()
-delaySeconds n
-    | n <= 0 = return ()
-    | otherwise = do
-        let m = min n 1000
-        threadDelay (m * 1000000)
-        delaySeconds (n - m)
-
--- | Killing a token manager.
+-- | Killing a token manager.  Nothing to do since no thread is spawned;
+--   kept for compatibility.
 killTokenManager :: TokenManager -> IO ()
-killTokenManager TokenManager{..} = killThread threadId
+killTokenManager _ = return ()
 
 ----------------------------------------------------------------
 
@@ -137,12 +128,6 @@ readSecret :: IOArray Int Secret -> Index -> IO Secret
 readSecret secrets idx0 = do
     n <- rangeSize <$> getBounds secrets
     readArray secrets $ fromIntegral idx0 `mod` n
-
-readCurrentSecret :: IOArray Int Secret -> I.IORef Int -> IO (Secret, Index)
-readCurrentSecret arr ref = do
-    idx <- I.readIORef ref
-    sec <- readArray arr idx
-    return (sec, fromIntegral idx)
 
 ----------------------------------------------------------------
 

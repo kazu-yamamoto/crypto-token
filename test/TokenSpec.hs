@@ -30,6 +30,14 @@ spec = do
             decryptToken mgr tb `shouldReturn` Just "Bar"
             killTokenManager mgr
 
+        it "rotates after intervals with no tokens, more than the slots" $ do
+            mgr <- spawnTokenManager $ defaultConfig{interval = 1, tokenLifetime = 1}
+            t1 <- encryptToken mgr "Foo"
+            threadDelay 3500000
+            t2 <- encryptToken mgr "Bar"
+            decryptToken mgr t1 `shouldReturn` Nothing
+            decryptToken mgr t2 `shouldReturn` Just "Bar"
+
         it "refuses a tampered token" $ do
             mgr <- spawnTokenManager defaultConfig
             t <- encryptToken mgr "Foo"
