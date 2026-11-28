@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -23,7 +24,7 @@ module Crypto.Token (
 
 import Control.Concurrent
 import qualified Control.Exception as E
-import Control.Monad (when)
+import Control.Monad (join, unless, when)
 import Crypto.Cipher.AES (AES256)
 import Crypto.Cipher.Types (AEADMode (..), AuthTag (..))
 import qualified Crypto.Cipher.Types as C
@@ -33,9 +34,15 @@ import Data.Array.IO
 import qualified Data.ByteArray as BA
 import qualified Data.ByteString as BS
 import qualified Data.IORef as I
+import Data.Maybe (isJust)
 import Data.Word
 import GHC.Clock (getMonotonicTimeNSec)
+import GHC.Conc.Sync (labelThread)
+#if !defined(mingw32_HOST_OS)
+import GHC.Event (getSystemTimerManager, registerTimeout, unregisterTimeout)
+#endif
 import Network.ByteOrder
+import System.Mem.Weak (deRefWeak)
 
 ----------------------------------------------------------------
 
@@ -50,7 +57,7 @@ data Config = Config
     -- ^ The token lifetime in seconds, that is, tokens can be decrypted in this period.
     --   It is cut short if it spans more than 65535 intervals.
     , threadName :: String
-    -- ^ Not used: no thread is spawned any more.
+    -- ^ The label of the thread used without the timer manager.
     }
     deriving (Eq, Show)
 
@@ -74,10 +81,14 @@ data TokenManager = TokenManager
     , getEncryptSecret :: IO (Secret, Index)
     , getDecryptSecret :: Index -> IO Secret
     , lifetimeNSec :: Word64
+    , stopRotation :: IO ()
     }
 
--- | Spawning a token manager.  No thread is spawned: a new secret is
---   made when a token is encrypted after an 'interval' has passed.
+-- | Spawning a token manager.  Secrets are rotated every 'interval' by a
+--   timer of the RTS, with no thread of its own, also when no token is
+--   made.  The timer ends with 'killTokenManager', or once the manager is
+--   garbage-collected.  Without the timer manager of the threaded RTS on
+--   a POSIX system, a thread does the same.
 --   This throws an 'IOError' if 'interval' is not positive.
 spawnTokenManager :: Config -> IO TokenManager
 spawnTokenManager Config{..} = do
@@ -94,18 +105,34 @@ spawnTokenManager Config{..} = do
     writeArray arr 0 ent
     epoch <- currentEpoch
     var <- newMVar (0, epoch)
+    weak <- mkWeakMVar var (return ())
+    stop <- startRotation threadName (untilNext interval) $ do
+        mvar <- deRefWeak weak
+        case mvar of
+            Nothing -> return False
+            Just v -> True <$ rotate arr v
     hkey <- newHeaderKey
     return $
-        TokenManager hkey (readCurrentSecret arr var) (readSecret arr) $
-            fromIntegral lifetime * 1000000000
+        TokenManager
+            { headerKey = hkey
+            , getEncryptSecret = rotate arr var
+            , getDecryptSecret = readSecret arr
+            , lifetimeNSec = fromIntegral lifetime * 1000000000
+            , stopRotation = do
+                stop
+                -- the secrets made so far are forgotten
+                modifyMVar_ var $ \st -> do
+                    n <- rangeSize <$> getBounds arr
+                    mapM_ (\i -> generateSecret >>= writeArray arr i) [0 .. n - 1]
+                    return st
+            }
   where
     currentEpoch = (`div` intervalNSec) <$> getMonotonicTimeNSec
     intervalNSec = fromIntegral interval * 1000000000 :: Word64
     -- The secrets of the intervals passed since the last rotation are
     -- replaced; with more of them than slots, each slot once.
-    readCurrentSecret
-        :: IOArray Int Secret -> MVar (Int, Word64) -> IO (Secret, Index)
-    readCurrentSecret arr var = modifyMVar var $ \(idx, epoch0) -> do
+    rotate :: IOArray Int Secret -> MVar (Int, Word64) -> IO (Secret, Index)
+    rotate arr var = modifyMVar var $ \(idx, epoch0) -> do
         epoch <- max epoch0 <$> currentEpoch
         n <- rangeSize <$> getBounds arr
         let steps = epoch - epoch0
@@ -117,10 +144,67 @@ spawnTokenManager Config{..} = do
         sec <- readArray arr idx'
         return ((idx', epoch), (sec, fromIntegral idx'))
 
--- | Killing a token manager.  Nothing to do since no thread is spawned;
---   kept for compatibility.
+-- | Microseconds until the next multiple of the interval in seconds, at
+--   most 1000 seconds so that it fits a 32-bit 'Int'.
+untilNext :: Int -> IO Int
+untilNext interval = do
+    now <- getMonotonicTimeNSec
+    let i = fromIntegral interval * 1000000000 :: Word64
+        ns = i - now `mod` i
+    return $ fromIntegral (min ns 1000000000000 `div` 1000) + 1
+
+-- | Running the action at the times given until it answers 'False' or
+--   the returned action is run.
+startRotation :: String -> IO Int -> IO Bool -> IO (IO ())
+#if defined(mingw32_HOST_OS)
+startRotation = startRotationThread
+#else
+startRotation name next tick
+    | rtsSupportsBoundThreads = do
+        mgr <- getSystemTimerManager
+        -- Nothing once stopped
+        ref <- I.newIORef $ Just Nothing
+        let schedule = do
+                us <- next
+                key <- registerTimeout mgr us fire
+                live <- I.atomicModifyIORef' ref $ \m ->
+                    maybe (Nothing, False) (const (Just (Just key), True)) m
+                unless live $ unregisterTimeout mgr key
+            fire = do
+                live <- isJust <$> I.readIORef ref
+                when live $ do
+                    continue <- tick `E.catch` ignoreSync
+                    when continue schedule
+        schedule
+        return $ do
+            m <- I.atomicModifyIORef' ref $ \m -> (Nothing, m)
+            mapM_ (unregisterTimeout mgr) (join m)
+    | otherwise = startRotationThread name next tick
+#endif
+
+startRotationThread :: String -> IO Int -> IO Bool -> IO (IO ())
+startRotationThread name next tick = do
+    stopped <- I.newIORef False
+    let loop = do
+            next >>= threadDelay
+            s <- I.readIORef stopped
+            unless s $ do
+                continue <- tick `E.catch` ignoreSync
+                when continue loop
+    tid <- forkIO loop
+    labelThread tid name
+    return $ I.atomicWriteIORef stopped True
+
+-- | A failed rotation is retried at the next time.
+ignoreSync :: E.SomeException -> IO Bool
+ignoreSync e = case E.fromException e of
+    Just (E.SomeAsyncException _) -> E.throwIO e
+    Nothing -> return True
+
+-- | Killing a token manager: its rotation stops and the secrets made so
+--   far are forgotten.
 killTokenManager :: TokenManager -> IO ()
-killTokenManager _ = return ()
+killTokenManager = stopRotation
 
 ----------------------------------------------------------------
 

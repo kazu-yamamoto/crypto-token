@@ -38,6 +38,14 @@ spec = do
             decryptToken mgr t1 `shouldReturn` Nothing
             decryptToken mgr t2 `shouldReturn` Just "Bar"
 
+        it "forgets its secrets when killed" $ do
+            mgr <- spawnTokenManager defaultConfig
+            t <- encryptToken mgr "Foo"
+            killTokenManager mgr
+            decryptToken mgr t `shouldReturn` Nothing
+            t' <- encryptToken mgr "Bar"
+            decryptToken mgr t' `shouldReturn` Just "Bar"
+
         it "refuses a tampered token" $ do
             mgr <- spawnTokenManager defaultConfig
             t <- encryptToken mgr "Foo"
