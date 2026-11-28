@@ -1,5 +1,10 @@
 # ChangeLog for crypto-token
 
+## 0.2.2
+
+* Rotate secrets by an RTS timer, with no thread of its own
+  [#2](https://github.com/kazu-yamamoto/crypto-token/pull/2)
+
 ## 0.2.1
 
 * `tokenLifetime` is exact.  A token carries its issue time and is refused
